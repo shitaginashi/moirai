@@ -1,0 +1,31 @@
+schedule_contract:
+  grid_unit_hours: 8
+
+  # Harvester / Kuma observation & trend posture
+  harvest:
+    baseline_intervals: 1          # 8h fixed baseline
+    watch_ramp_intervals:
+      active_or_pulse: 0.5         # 4h check (or managed in ephemeral publish/watch buffer)
+      elevated_pressure: 0.375     # 3h elevated pressure band
+      high_pressure_ceiling: 0.25  # 2h ceiling (never sub-2h churn)
+
+  # Orthogonal ID client: well-behaved, never requests extra polls
+  id_client:
+    interval_intervals: 1          # strictly 8h standard interval
+    mode: "orthogonal_harmonize"
+
+  # Publisher execution window
+  publisher:
+    life_support_timeout_intervals: null  # configured per window N
+    preempt_on_pressure_spike: true
+    hierarchy: ["scheduled", "banked", "custom"]
+
+  # Brand assets (avatars / banners): invariant exposure + out-of-phase 28d/14d equivalent
+  brand_assets:
+    min_exposure_intervals: 30     # 240h (10d) invariant floor before any swap
+    rotation_cycle_intervals: 84   # 672h (28d) baseline cycle
+    phase_offset_intervals: 42     # 336h (14d) offset between avatar and banner
+    normal_mode: "tracked_underrepresented_first"
+    low_engagement_mode: "trended_relevance_bid"
+    emergency_refresh:
+      requires_min_exposure_elapsed: true 

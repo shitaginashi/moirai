@@ -517,6 +517,9 @@ def serve_stdio(governor: MoiraiGovernor) -> None:
                 reply = {"id": msg_id, "ok": True, "result": out}
             else:
                 raise ValueError(f"Unsupported op: {op}")
+        except (PermissionError, ValueError) as exc:
+            log.warning("Rejected op=%s: %s", op, exc)
+            reply = {"id": msg_id, "ok": False, "error": str(exc)}
         except Exception as exc:
             log.exception("Error handling op=%s", op)
             reply = {"id": msg_id, "ok": False, "error": str(exc)}

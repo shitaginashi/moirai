@@ -8,8 +8,14 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from hosts_config import load_host_profile
 
 import yaml
+
+profile = load_host_profile(host_name="shiro")
+data_bin = Path(profile["data_bin"])
+bank_bin = Path(profile["bank_bin"])
+bank_bin.mkdir(parents=True, exist_ok=True)
 
 FRAME_END = "===MOIRAI_YAML_END==="
 _T0 = time.monotonic()
@@ -181,6 +187,11 @@ def main() -> None:
             json_out = hydrate_json_payload(mandate, platform="BS", precursor_id="shiro-mock-01")
             out_json_path = data_root / "moirai" / "e2e_payload.json"
             out_json_path.write_text(json.dumps(json_out, indent=2) + "\n", encoding="utf-8")
+
+            json_out = hydrate_json_payload(mandate, platform="BS", precursor_id="shiro-mock-01")
+            out_json_path = bank_bin / json_out["precursor_file"]
+            out_json_path.write_text(json.dumps(json_out, indent=2) + "\n", encoding="utf-8")
+            log_step(f"5/5 exported precursor JSON to {out_json_path}")
 
             log_step("5/5 review generated JSON output")
             print("--- GENERATED JSON OUTPUT ---")

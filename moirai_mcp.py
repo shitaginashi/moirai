@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sqlite3
 import sys
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from hosts_config import load_host_profile
 
 import yaml
 
+from hosts_config import load_host_profile
 from snapshot import utc_now_iso, write_domain_snapshot
 
 logging.basicConfig(
@@ -21,9 +22,6 @@ logging.basicConfig(
     format="%(asctime)s [moirai] %(levelname)s %(message)s",
 )
 log = logging.getLogger("moirai")
-
-import time
-from contextlib import contextmanager
 
 
 @contextmanager
@@ -48,7 +46,9 @@ def logged_step(op_name: str, domain_id: str | None = None, heartbeat_sec: float
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.info("DONE op=%s%s elapsed_ms=%d", op_name, target, elapsed_ms)
 
+
 FRAME_END = "===MOIRAI_YAML_END==="
+VALID_RECEIPT_STATUSES = {"fulfilled", "aborted", "blocked"}
 
 
 def parse_iso(ts: str | None) -> datetime | None:
@@ -64,7 +64,22 @@ def resolve_base_dir(argv: list[str] | None = None) -> tuple[Path, dict[str, Any
     parser.add_argument("--data-root", type=Path, default=None)
     known, _ = parser.parse_known_args(argv)
 
-    profile = load_host_profile(host_name=known.host, hosts_file=known.hosts_file)
+    cfg_path = known.hosts_file or Path(__file__).resolve().with_name("hosts.yml")
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Required hosts.yml not found at {cfg_path}")
+
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_cfg, dict) or not isinstance(raw_cfg.get("targets"), dict):
+        raise ValueError(f"Invalid hosts.yml at {cfg_path}: expected top-level 'targets' mapping")
+
+    profile = load_host_profile(host_name=known.host, hosts_file=cfg_path)
+    if not isinstance(profile, dict):
+        raise ValueError(f"Invalid host profile resolved from {cfg_path}")
+
+    for req_key in ("data_bin", "bank_bin", "lolth_bin"):
+        if not profile.get(req_key):
+            raise ValueError(f"Host profile '{profile.get('host_name')}' missing required '{req_key}'")
+
     data_root = known.data_root if known.data_root is not None else Path(profile["data_bin"])
     return data_root / "moirai", profile
 
@@ -74,19 +89,45 @@ class MoiraiGovernor:
         self.db_path = db_path
         self.state_dir = state_dir
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         with schema_path.open("r", encoding="utf-8") as f:
             self.conn.executescript(f.read())
 
-    def _assert_lease(self, dom: sqlite3.Row, args: dict[str, Any]) -> None:
-        provided_epoch = args.get("lease_epoch")
+    @contextmanager
+    def _tx(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.conn.execute("COMMIT")
+        except Exception:
+            try:
+                self.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _assert_lease(self, dom: sqlite3.Row, args: dict[str, Any], now_dt: datetime) -> int:
+        if "lease_epoch" not in args or args.get("lease_epoch") is None:
+            raise PermissionError(
+                f"Missing required lease_epoch for domain '{dom['domain_id']}' "
+                f"(active={int(dom['lease_epoch'] or 0)}, holder={dom['active_client_id']})"
+            )
+        provided_epoch = int(args["lease_epoch"])
         active_epoch = int(dom["lease_epoch"] or 0)
-        if provided_epoch is not None and int(provided_epoch) != active_epoch:
+        if provided_epoch != active_epoch:
             raise PermissionError(
                 f"Stale lease_epoch {provided_epoch} for domain '{dom['domain_id']}' "
                 f"(active={active_epoch}, holder={dom['active_client_id']})"
             )
+        lease_exp = parse_iso(dom["lease_expires_at"])
+        if lease_exp is not None and now_dt >= lease_exp:
+            raise PermissionError(
+                f"Expired lease_epoch {active_epoch} for domain '{dom['domain_id']}' "
+                f"(expired_at={dom['lease_expires_at']}, holder={dom['active_client_id']})"
+            )
+        return provided_epoch
 
     def _expire_stale_mandates(self, domain_id: str, now_dt: datetime, now_iso: str) -> None:
         rows = self.conn.execute(
@@ -102,10 +143,42 @@ class MoiraiGovernor:
                 self.conn.execute(
                     """
                     UPDATE mandates SET status = 'expired', resolved_at = ?
-                    WHERE mandate_id = ?
+                    WHERE mandate_id = ? AND status = 'issued'
                     """,
                     (now_iso, r["mandate_id"]),
                 )
+
+    def _recompute_domain_status(self, domain_id: str, now_iso: str) -> str:
+        dom = self.conn.execute(
+            "SELECT status FROM domains WHERE domain_id = ?",
+            (domain_id,),
+        ).fetchone()
+        if dom is None:
+            raise ValueError(f"Unregistered domain_id: {domain_id}")
+
+        if dom["status"] == "paused":
+            return "paused"
+
+        active_flags = self.conn.execute(
+            """
+            SELECT code, severity FROM flags
+            WHERE domain_id = ? AND cleared_at IS NULL
+            """,
+            (domain_id,),
+        ).fetchall()
+
+        has_block = any(f["severity"] == "block" for f in active_flags)
+        has_discretion = any(f["code"] == "NEEDS_DISCRETION" for f in active_flags)
+        next_status = (
+            "blocked"
+            if has_block
+            else ("discretion_pending" if has_discretion else "active")
+        )
+        self.conn.execute(
+            "UPDATE domains SET status = ?, updated_at = ? WHERE domain_id = ?",
+            (next_status, now_iso, domain_id),
+        )
+        return next_status
 
     def register_domain(self, args: dict[str, Any]) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc)
@@ -120,11 +193,40 @@ class MoiraiGovernor:
             else None
         )
 
-        with self.conn:
+        lease_ttl_sec = int(args.get("lease_ttl_sec", 900))
+        force_bump = bool(args.get("force_bump", False))
+        lease_expires_at = (now_dt + timedelta(seconds=lease_ttl_sec)).isoformat()
+
+        with self._tx():
             existing = self.conn.execute(
-                "SELECT registry_rev, next_due_at, active_client_id, lease_epoch FROM domains WHERE domain_id = ?",
+                """
+                SELECT registry_rev, next_due_at, active_client_id, manager_host,
+                       lease_epoch, lease_expires_at
+                FROM domains WHERE domain_id = ?
+                """,
                 (domain_id,),
             ).fetchone()
+
+            same_holder = (
+                existing is not None
+                and existing["active_client_id"] == client_id
+                and existing["manager_host"] == args["manager_host"]
+            )
+
+            if existing and same_holder and not force_bump:
+                # Idempotent re-attach: renew lease TTL without bumping epoch or aborting active mandates
+                next_epoch = int(existing["lease_epoch"] or 1)
+                rev = int(existing["registry_rev"]) + 1
+                bumped_client = None
+                reattached = True
+            else:
+                prev_epoch = int(existing["lease_epoch"]) if existing else 0
+                next_epoch = prev_epoch + 1
+                rev = (int(existing["registry_rev"]) + 1) if existing else 1
+                prev_client = existing["active_client_id"] if existing else None
+                bumped_client = prev_client if (prev_client and prev_client != client_id) else None
+                reattached = False
+
 
             rev = (int(existing["registry_rev"]) + 1) if existing else 1
             prev_epoch = int(existing["lease_epoch"]) if existing else 0
@@ -208,7 +310,7 @@ class MoiraiGovernor:
         cooldown_until = telem.get("cooldown_until")
         ledger_hash = telem.get("ledger_hash")
 
-        with self.conn:
+        with self._tx():
             dom = self.conn.execute(
                 "SELECT * FROM domains WHERE domain_id = ?",
                 (domain_id,),
@@ -216,23 +318,54 @@ class MoiraiGovernor:
             if dom is None:
                 raise ValueError(f"Unregistered domain_id: {domain_id}")
 
-            self._assert_lease(dom, args)
+            now_dt = parse_iso(now_iso) or datetime.now(timezone.utc)
+            lease_epoch = self._assert_lease(dom, args, now_dt)
 
-            if receipt and receipt.get("mandate_id"):
-                self.conn.execute(
+            if receipt:
+                mandate_id = receipt.get("mandate_id")
+                receipt_status = receipt.get("status")
+                if not mandate_id:
+                    raise ValueError("mandate_receipt missing required mandate_id")
+                if receipt_status not in VALID_RECEIPT_STATUSES:
+                    raise ValueError(f"Invalid mandate_receipt status: {receipt_status}")
+
+                mnd = self.conn.execute(
+                    "SELECT * FROM mandates WHERE mandate_id = ?",
+                    (mandate_id,),
+                ).fetchone()
+                if mnd is None:
+                    raise ValueError(f"Unknown mandate_id in receipt: {mandate_id}")
+                if mnd["domain_id"] != domain_id:
+                    raise PermissionError(
+                        f"Mandate '{mandate_id}' belongs to domain '{mnd['domain_id']}', not '{domain_id}'"
+                    )
+                if int(mnd["lease_epoch"] or 0) != lease_epoch:
+                    raise PermissionError(
+                        f"Mandate '{mandate_id}' lease_epoch {mnd['lease_epoch']} "
+                        f"does not match active lease_epoch {lease_epoch}"
+                    )
+                if mnd["status"] != "issued":
+                    raise ValueError(
+                        f"Mandate '{mandate_id}' is in status '{mnd['status']}', expected 'issued'"
+                    )
+
+                updated = self.conn.execute(
                     """
                     UPDATE mandates
                     SET status = ?, resolved_at = ?, artifact_ref = ?
-                    WHERE mandate_id = ? AND domain_id = ?
+                    WHERE mandate_id = ? AND domain_id = ? AND lease_epoch = ? AND status = 'issued'
                     """,
                     (
-                        receipt["status"],
+                        receipt_status,
                         now_iso,
                         receipt.get("artifact_ref"),
-                        receipt["mandate_id"],
+                        mandate_id,
                         domain_id,
+                        lease_epoch,
                     ),
                 )
+                if updated.rowcount != 1:
+                    raise ValueError(f"Failed to transition mandate '{mandate_id}' from 'issued'")
 
             for flg in flags:
                 self.conn.execute(
@@ -249,15 +382,7 @@ class MoiraiGovernor:
                     ),
                 )
 
-            has_block_flag = any(f.get("severity") == "block" for f in flags)
-            has_discretion = any(f.get("code") == "NEEDS_DISCRETION" for f in flags)
-            next_status = (
-                "blocked"
-                if has_block_flag
-                else ("discretion_pending" if has_discretion else "active")
-            )
             next_rev = int(dom["registry_rev"]) + 1
-
             self.conn.execute(
                 """
                 UPDATE domains
@@ -265,7 +390,6 @@ class MoiraiGovernor:
                     last_inventory_ready = ?,
                     cooldown_until = COALESCE(?, cooldown_until),
                     last_ledger_hash = COALESCE(?, last_ledger_hash),
-                    status = ?,
                     registry_rev = ?,
                     updated_at = ?
                 WHERE domain_id = ?
@@ -275,12 +399,12 @@ class MoiraiGovernor:
                     inventory,
                     cooldown_until,
                     ledger_hash,
-                    next_status,
                     next_rev,
                     now_iso,
                     domain_id,
                 ),
             )
+            self._recompute_domain_status(domain_id, now_iso)
 
             self.conn.execute(
                 """
@@ -304,13 +428,129 @@ class MoiraiGovernor:
         write_domain_snapshot(self.conn, domain_id, self.state_dir)
         return {"accepted": True, "registry_rev": next_rev}
 
+    def resolve_flags(self, args: dict[str, Any]) -> dict[str, Any]:
+        domain_id = args["domain_id"]
+        now_iso = utc_now_iso()
+        flag_ids = args.get("flag_ids")
+        code = args.get("code")
+        resolution = args.get("resolution", "cleared")
+
+        with self._tx():
+            dom = self.conn.execute(
+                "SELECT * FROM domains WHERE domain_id = ?",
+                (domain_id,),
+            ).fetchone()
+            if dom is None:
+                raise ValueError(f"Unregistered domain_id: {domain_id}")
+            self._assert_lease(dom, args, now_dt)
+
+            if flag_ids:
+                placeholders = ",".join("?" for _ in flag_ids)
+                cur = self.conn.execute(
+                    f"""
+                    UPDATE flags
+                    SET cleared_at = ?, resolution = ?
+                    WHERE domain_id = ? AND cleared_at IS NULL AND flag_id IN ({placeholders})
+                    """,
+                    (now_iso, resolution, domain_id, *flag_ids),
+                )
+            elif code:
+                cur = self.conn.execute(
+                    """
+                    UPDATE flags
+                    SET cleared_at = ?, resolution = ?
+                    WHERE domain_id = ? AND cleared_at IS NULL AND code = ?
+                    """,
+                    (now_iso, resolution, domain_id, code),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    UPDATE flags
+                    SET cleared_at = ?, resolution = ?
+                    WHERE domain_id = ? AND cleared_at IS NULL
+                    """,
+                    (now_iso, resolution, domain_id),
+                )
+
+            next_rev = int(dom["registry_rev"]) + 1
+            self.conn.execute(
+                "UPDATE domains SET registry_rev = ?, updated_at = ? WHERE domain_id = ?",
+                (next_rev, now_iso, domain_id),
+            )
+            status = self._recompute_domain_status(domain_id, now_iso)
+
+        write_domain_snapshot(self.conn, domain_id, self.state_dir)
+        return {
+            "resolved": True,
+            "domain_id": domain_id,
+            "cleared_count": cur.rowcount,
+            "status": status,
+            "registry_rev": next_rev,
+        }
+
+    def resolve_discretion(self, args: dict[str, Any]) -> dict[str, Any]:
+        domain_id = args["domain_id"]
+        decision = args.get("decision", "approve")
+        now_iso = utc_now_iso()
+
+        if decision not in ("approve", "block", "defer"):
+            raise ValueError(f"Invalid discretion decision: {decision}")
+
+        with self._tx():
+            dom = self.conn.execute(
+                "SELECT * FROM domains WHERE domain_id = ?",
+                (domain_id,),
+            ).fetchone()
+            if dom is None:
+                raise ValueError(f"Unregistered domain_id: {domain_id}")
+            self._assert_lease(dom, args, now_dt)
+
+            cleared = 0
+            if decision in ("approve", "block"):
+                cur = self.conn.execute(
+                    """
+                    UPDATE flags
+                    SET cleared_at = ?, resolution = ?
+                    WHERE domain_id = ? AND code = 'NEEDS_DISCRETION' AND cleared_at IS NULL
+                    """,
+                    (now_iso, f"discretion_{decision}", domain_id),
+                )
+                cleared = cur.rowcount
+
+            if decision == "block":
+                self.conn.execute(
+                    """
+                    INSERT INTO flags (domain_id, code, severity, context_slice, raised_at)
+                    VALUES (?, 'DISCRETION_BLOCKED', 'block', ?, ?)
+                    """,
+                    (domain_id, args.get("context_slice", "resolved_discretion"), now_iso),
+                )
+
+            next_rev = int(dom["registry_rev"]) + 1
+            self.conn.execute(
+                "UPDATE domains SET registry_rev = ?, updated_at = ? WHERE domain_id = ?",
+                (next_rev, now_iso, domain_id),
+            )
+            status = self._recompute_domain_status(domain_id, now_iso)
+
+        write_domain_snapshot(self.conn, domain_id, self.state_dir)
+        return {
+            "resolved": True,
+            "domain_id": domain_id,
+            "decision": decision,
+            "cleared_discretion_flags": cleared,
+            "status": status,
+            "registry_rev": next_rev,
+        }
+
     def pull_mandate(self, args: dict[str, Any]) -> dict[str, Any]:
         domain_id = args["domain_id"]
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
         ttl_sec = int(args.get("ttl_sec", 900))
 
-        with self.conn:
+        with self._tx():
             dom = self.conn.execute(
                 "SELECT * FROM domains WHERE domain_id = ?",
                 (domain_id,),
@@ -318,10 +558,8 @@ class MoiraiGovernor:
             if dom is None:
                 raise ValueError(f"Unregistered domain_id: {domain_id}")
 
-            self._assert_lease(dom, args)
+            lease_epoch = self._assert_lease(dom, args, now_dt)
             self._expire_stale_mandates(domain_id, now_dt, now_iso)
-
-            lease_epoch = int(dom["lease_epoch"] or 0)
 
             existing_issued = self.conn.execute(
                 """
@@ -497,10 +735,23 @@ def serve_stdio(governor: MoiraiGovernor) -> None:
                         "server": "moirai",
                         "version": "0.2.0-yaml",
                         "wire_format": "yaml",
-                        "tools": ["register_domain", "report_telemetry", "pull_mandate"],
+                        "transport": "custom-yaml-stdio",
+                        "tools": [
+                            "register_domain",
+                            "report_telemetry",
+                            "pull_mandate",
+                            "resolve_flags",
+                            "resolve_discretion",
+                        ],
                     },
                 }
-            elif op in ("register_domain", "report_telemetry", "pull_mandate"):
+            elif op in (
+                "register_domain",
+                "report_telemetry",
+                "pull_mandate",
+                "resolve_flags",
+                "resolve_discretion",
+            ):
                 handler = getattr(governor, op)
                 out = handler(params)
                 reply = {"id": msg_id, "ok": True, "result": out}

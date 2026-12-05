@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS domains (
     client_mode            TEXT NOT NULL DEFAULT 'persistent'
                            CHECK (client_mode IN ('persistent', 'on_demand')),
     lease_epoch            INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at       TEXT,
     polarity               TEXT NOT NULL CHECK (polarity IN ('fixed', 'event', 'hybrid_pressure')),
     interval_sec           INTEGER CHECK (interval_sec IS NULL OR interval_sec > 0),
     min_cooldown_sec       INTEGER NOT NULL DEFAULT 0 CHECK (min_cooldown_sec >= 0),
@@ -48,7 +49,8 @@ CREATE TABLE IF NOT EXISTS flags (
     severity               TEXT NOT NULL CHECK (severity IN ('info', 'warn', 'block')),
     context_slice          TEXT NOT NULL,
     raised_at              TEXT NOT NULL,
-    cleared_at             TEXT
+    cleared_at             TEXT,
+    resolution             TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_flags_domain_open

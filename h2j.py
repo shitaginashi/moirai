@@ -89,6 +89,44 @@ def fetch_live_sample(feed_url: str = "https://httpbin.org/json", timeout: float
         ]
 
 
+def read_harvester_pressure(harvester_db: Path, fallback_rows: list[dict]) -> tuple[list[dict], float]:
+    if not harvester_db.is_file():
+        total_w = sum(float(r["weight"]) for r in fallback_rows)
+        return fallback_rows, float(min(1.0, round(total_w, 3)))
+
+    conn = sqlite3.connect(f"file:{harvester_db}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(observations)").fetchall()}
+        if not cols:
+            total_w = sum(float(r["weight"]) for r in fallback_rows)
+            return fallback_rows, float(min(1.0, round(total_w, 3)))
+
+        body_col = "body" if "body" in cols else ("text" if "text" in cols else None)
+        weight_expr = "COALESCE(weight, 0.25)" if "weight" in cols else "0.25"
+        source_expr = "COALESCE(source, 'bs')" if "source" in cols else "'bs'"
+        text_expr = f"COALESCE({body_col}, '')" if body_col else "''"
+
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                f"""
+                SELECT obs_id, {source_expr} AS source, {text_expr} AS text, {weight_expr} AS weight
+                FROM observations
+                ORDER BY rowid DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        ]
+        if not rows:
+            total_w = sum(float(r["weight"]) for r in fallback_rows)
+            return fallback_rows, float(min(1.0, round(total_w, 3)))
+
+        total_w = sum(float(r["weight"]) for r in rows)
+        return rows, float(min(1.0, round(total_w, 3)))
+    finally:
+        conn.close()
+
 def init_test_harvest_db(db_path: Path, rows: list[dict]) -> float:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
@@ -136,25 +174,24 @@ def build_precursor_json(mandate: dict, platform_code: str, precursor_id: str, r
         },
     }
 
-
 def main() -> None:
     profile = load_host_profile(host_name="shiro")
     data_bin = Path(profile["data_bin"])
     bank_bin = Path(profile["bank_bin"])
     bank_bin.mkdir(parents=True, exist_ok=True)
 
-    harvest_db = data_bin / "moirai" / "harvest.db"
+    harvester_db = data_bin / "harvester.db"
 
-    log_step("1/5 fetching live sample & loading harvest DB")
-    rows = fetch_live_sample()
-    pressure = init_test_harvest_db(harvest_db, rows)
-    log_step(f"Loaded {len(rows)} rows into {harvest_db} (derived pressure={pressure})")
+    log_step("1/5 reading persisted harvester DB & computing pressure")
+    fallback_rows = fetch_live_sample()
+    rows, pressure = read_harvester_pressure(harvester_db, fallback_rows)
+    log_step(f"Loaded {len(rows)} rows via {harvester_db} (derived pressure={pressure})")
 
     server_script = Path(__file__).with_name("moirai_mcp.py")
     env = {**os.environ, "MOIRAI_HOST": "shiro"}
 
     proc = subprocess.Popen(
-        [sys.executable, str(server_script)],
+        [sys.executable, "-u", str(server_script)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -168,7 +205,7 @@ def main() -> None:
     try:
         log_step("2/5 initialize & register ds0p on lolth@shiro")
         init_r = yaml_call(proc, {"id": 1, "op": "initialize"})
-        assert init_r["ok"] is True
+        assert init_r["ok"] is True, init_r
 
         reg_r = yaml_call(
             proc,
@@ -182,16 +219,16 @@ def main() -> None:
                     "client_mode": "on_demand",
                     "polarity": "hybrid_pressure",
                     "interval_sec": 28800,
-                    "min_cooldown_sec": 7200,
+                    "min_cooldown_sec": 0,
                     "preempt_absorbs_next": True,
                     "pressure_trigger": 0.75,
                 },
             },
         )
-        assert reg_r["ok"] is True
+        assert reg_r["ok"] is True, reg_r
         epoch = reg_r["result"]["lease_epoch"]
 
-        log_step("3/5 report telemetry from harvest DB")
+        log_step("3/5 report telemetry from harvester DB")
         tel_r = yaml_call(
             proc,
             {
@@ -203,13 +240,13 @@ def main() -> None:
                     "telemetry": {
                         "pressure_score": pressure,
                         "inventory_ready": len(rows),
-                        "sub_metrics": {"harvest_db": str(harvest_db), "rows": len(rows)},
+                        "sub_metrics": {"harvester_db": str(harvester_db), "rows": len(rows)},
                     },
                     "flags": [],
                 },
             },
         )
-        assert tel_r["ok"] is True
+        assert tel_r["ok"] is True, tel_r
 
         log_step("4/5 pull_mandate & export 3_<id>_<XX>.json to bank_bin")
         m_r = yaml_call(
@@ -220,14 +257,13 @@ def main() -> None:
                 "params": {"domain_id": "ds0p", "lease_epoch": epoch},
             },
         )
-        assert m_r["ok"] is True
+        assert m_r["ok"] is True, m_r
         mandate = m_r["result"]
-        assert mandate["directive"] == "EXECUTE_PREEMPT"
+        assert mandate["directive"] == "EXECUTE_PREEMPT", mandate
 
         doc = build_precursor_json(mandate, "bs", "shiro-harvest-01", rows)
         out_path = bank_bin / doc["precursor_file"]
-        serialized = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-        out_path.write_text(serialized, encoding="utf-8")
+        out_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         roundtrip = json.loads(out_path.read_text(encoding="utf-8"))
         assert roundtrip["mandate_id"] == mandate["mandate_id"]
@@ -255,7 +291,7 @@ def main() -> None:
                 },
             },
         )
-        assert done_r["ok"] is True
+        assert done_r["ok"] is True, done_r
         log_step("PASS: harvest -> JSON live-path test finished.")
     finally:
         if proc.stdin:

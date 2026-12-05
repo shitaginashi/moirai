@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from hosts_config import load_host_profile
 
 import yaml
 
@@ -56,28 +57,16 @@ def parse_iso(ts: str | None) -> datetime | None:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
-def resolve_base_dir(argv: list[str] | None = None) -> Path:
+def resolve_base_dir(argv: list[str] | None = None) -> tuple[Path, dict[str, Any]]:
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--host", type=str, default=None)
+    parser.add_argument("--hosts-file", type=Path, default=None)
     parser.add_argument("--data-root", type=Path, default=None)
-    parser.add_argument("--base-dir", type=Path, default=None)
     known, _ = parser.parse_known_args(argv)
 
-    if known.base_dir is not None:
-        return known.base_dir
-    if known.data_root is not None:
-        return known.data_root / "moirai"
-
-    env_base = os.environ.get("MOIRAI_BASE_DIR")
-    if env_base:
-        return Path(env_base)
-
-    env_root = os.environ.get("MOIRAI_DATA_ROOT")
-    if env_root:
-        return Path(env_root) / "moirai"
-
-    raise RuntimeError(
-        "Missing path variable: set MOIRAI_DATA_ROOT or MOIRAI_BASE_DIR (or pass --data-root / --base-dir)."
-    )
+    profile = load_host_profile(host_name=known.host, hosts_file=known.hosts_file)
+    data_root = known.data_root if known.data_root is not None else Path(profile["data_bin"])
+    return data_root / "moirai", profile
 
 
 class MoiraiGovernor:
@@ -528,7 +517,7 @@ def serve_stdio(governor: MoiraiGovernor) -> None:
 
 
 if __name__ == "__main__":
-    base = resolve_base_dir(sys.argv[1:])
+    base, _profile = resolve_base_dir(sys.argv[1:])
     gov = MoiraiGovernor(
         db_path=base / "registry.db",
         schema_path=Path(__file__).with_name("registry.sql"),

@@ -428,9 +428,26 @@ class MoiraiGovernor:
         write_domain_snapshot(self.conn, domain_id, self.state_dir)
         return {"accepted": True, "registry_rev": next_rev}
 
+    def _ensure_schema_migrations(self) -> None:
+        with self._tx():
+            domain_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(domains)").fetchall()
+            }
+            if domain_cols and "lease_expires_at" not in domain_cols:
+                self.conn.execute("ALTER TABLE domains ADD COLUMN lease_expires_at TEXT")
+
+            flag_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(flags)").fetchall()
+            }
+            if flag_cols and "resolution" not in flag_cols:
+                self.conn.execute("ALTER TABLE flags ADD COLUMN resolution TEXT")
+
     def resolve_flags(self, args: dict[str, Any]) -> dict[str, Any]:
         domain_id = args["domain_id"]
-        now_iso = utc_now_iso()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
         flag_ids = args.get("flag_ids")
         code = args.get("code")
         resolution = args.get("resolution", "cleared")
@@ -492,7 +509,8 @@ class MoiraiGovernor:
     def resolve_discretion(self, args: dict[str, Any]) -> dict[str, Any]:
         domain_id = args["domain_id"]
         decision = args.get("decision", "approve")
-        now_iso = utc_now_iso()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
 
         if decision not in ("approve", "block", "defer"):
             raise ValueError(f"Invalid discretion decision: {decision}")
@@ -558,7 +576,7 @@ class MoiraiGovernor:
             if dom is None:
                 raise ValueError(f"Unregistered domain_id: {domain_id}")
 
-            lease_epoch = self._assert_lease(dom, args, now_dt)
+            lease_epoch = self._assert_lease(dom, args)
             self._expire_stale_mandates(domain_id, now_dt, now_iso)
 
             existing_issued = self.conn.execute(

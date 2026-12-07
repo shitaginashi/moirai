@@ -1,4 +1,5 @@
 host.yml
+*.sql
 __pycache__/
 *.py[cod]
 *.db

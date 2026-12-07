@@ -94,6 +94,7 @@ class MoiraiGovernor:
         self.conn.row_factory = sqlite3.Row
         with schema_path.open("r", encoding="utf-8") as f:
             self.conn.executescript(f.read())
+        self._ensure_schema_migrations()
 
     @contextmanager
     def _tx(self):
@@ -107,6 +108,22 @@ class MoiraiGovernor:
             except sqlite3.Error:
                 pass
             raise
+
+    def _ensure_schema_migrations(self) -> None:
+        with self._tx():
+            domain_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(domains)").fetchall()
+            }
+            if domain_cols and "lease_expires_at" not in domain_cols:
+                self.conn.execute("ALTER TABLE domains ADD COLUMN lease_expires_at TEXT")
+
+            flag_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(flags)").fetchall()
+            }
+            if flag_cols and "resolution" not in flag_cols:
+                self.conn.execute("ALTER TABLE flags ADD COLUMN resolution TEXT")
 
     def _assert_lease(self, dom: sqlite3.Row, args: dict[str, Any], now_dt: datetime) -> int:
         if "lease_epoch" not in args or args.get("lease_epoch") is None:
@@ -213,26 +230,17 @@ class MoiraiGovernor:
                 and existing["manager_host"] == args["manager_host"]
             )
 
+            rev = (int(existing["registry_rev"]) + 1) if existing else 1
             if existing and same_holder and not force_bump:
-                # Idempotent re-attach: renew lease TTL without bumping epoch or aborting active mandates
                 next_epoch = int(existing["lease_epoch"] or 1)
-                rev = int(existing["registry_rev"]) + 1
                 bumped_client = None
                 reattached = True
             else:
                 prev_epoch = int(existing["lease_epoch"]) if existing else 0
                 next_epoch = prev_epoch + 1
-                rev = (int(existing["registry_rev"]) + 1) if existing else 1
                 prev_client = existing["active_client_id"] if existing else None
                 bumped_client = prev_client if (prev_client and prev_client != client_id) else None
                 reattached = False
-
-
-            rev = (int(existing["registry_rev"]) + 1) if existing else 1
-            prev_epoch = int(existing["lease_epoch"]) if existing else 0
-            next_epoch = prev_epoch + 1
-            prev_client = existing["active_client_id"] if existing else None
-            bumped_client = prev_client if (prev_client and prev_client != client_id) else None
 
             resolved_due = (
                 existing["next_due_at"]
@@ -243,15 +251,17 @@ class MoiraiGovernor:
             self.conn.execute(
                 """
                 INSERT INTO domains (
-                    domain_id, manager_host, active_client_id, client_mode, lease_epoch,
-                    polarity, interval_sec, min_cooldown_sec, preempt_absorbs_next,
-                    pressure_trigger, next_due_at, registry_rev, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    domain_id, manager_host, active_client_id, client_mode,
+                    lease_epoch, lease_expires_at, polarity, interval_sec,
+                    min_cooldown_sec, preempt_absorbs_next, pressure_trigger,
+                    next_due_at, registry_rev, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(domain_id) DO UPDATE SET
                     manager_host = excluded.manager_host,
                     active_client_id = excluded.active_client_id,
                     client_mode = excluded.client_mode,
                     lease_epoch = excluded.lease_epoch,
+                    lease_expires_at = excluded.lease_expires_at,
                     polarity = excluded.polarity,
                     interval_sec = excluded.interval_sec,
                     min_cooldown_sec = excluded.min_cooldown_sec,
@@ -267,6 +277,7 @@ class MoiraiGovernor:
                     client_id,
                     client_mode,
                     next_epoch,
+                    lease_expires_at,
                     args["polarity"],
                     interval_sec,
                     int(args.get("min_cooldown_sec", 0)),
@@ -294,6 +305,8 @@ class MoiraiGovernor:
             "domain_id": domain_id,
             "client_id": client_id,
             "lease_epoch": next_epoch,
+            "lease_expires_at": lease_expires_at,
+            "reattached": reattached,
             "bumped_client": bumped_client,
             "registry_rev": rev,
         }
@@ -428,22 +441,6 @@ class MoiraiGovernor:
         write_domain_snapshot(self.conn, domain_id, self.state_dir)
         return {"accepted": True, "registry_rev": next_rev}
 
-    def _ensure_schema_migrations(self) -> None:
-        with self._tx():
-            domain_cols = {
-                row["name"]
-                for row in self.conn.execute("PRAGMA table_info(domains)").fetchall()
-            }
-            if domain_cols and "lease_expires_at" not in domain_cols:
-                self.conn.execute("ALTER TABLE domains ADD COLUMN lease_expires_at TEXT")
-
-            flag_cols = {
-                row["name"]
-                for row in self.conn.execute("PRAGMA table_info(flags)").fetchall()
-            }
-            if flag_cols and "resolution" not in flag_cols:
-                self.conn.execute("ALTER TABLE flags ADD COLUMN resolution TEXT")
-
     def resolve_flags(self, args: dict[str, Any]) -> dict[str, Any]:
         domain_id = args["domain_id"]
         now_dt = datetime.now(timezone.utc)
@@ -524,26 +521,121 @@ class MoiraiGovernor:
                 raise ValueError(f"Unregistered domain_id: {domain_id}")
             self._assert_lease(dom, args, now_dt)
 
-            cleared = 0
-            if decision in ("approve", "block"):
-                cur = self.conn.execute(
-                    """
-                    UPDATE flags
-                    SET cleared_at = ?, resolution = ?
-                    WHERE domain_id = ? AND code = 'NEEDS_DISCRETION' AND cleared_at IS NULL
-                    """,
-                    (now_iso, f"discretion_{decision}", domain_id),
-                )
-                cleared = cur.rowcount
+            discretion_rows = self.conn.execute(
+                """
+                SELECT flag_id, context_slice FROM flags
+                WHERE domain_id = ? AND code = 'NEEDS_DISCRETION' AND cleared_at IS NULL
+                ORDER BY raised_at ASC
+                """,
+                (domain_id,),
+            ).fetchall()
 
-            if decision == "block":
+            local_indicator: dict[str, Any] = {
+                "decision": decision,
+                "recorded_at": now_iso,
+                "open_discretion_count": len(discretion_rows),
+            }
+
+            if decision == "defer":
+                defer_sec = args.get("defer_sec")
+                deferred_until = (
+                    (now_dt + timedelta(seconds=int(defer_sec))).isoformat()
+                    if defer_sec is not None
+                    else args.get("deferred_until")
+                )
                 self.conn.execute(
                     """
-                    INSERT INTO flags (domain_id, code, severity, context_slice, raised_at)
-                    VALUES (?, 'DISCRETION_BLOCKED', 'block', ?, ?)
+                    UPDATE flags
+                    SET resolution = 'deferred'
+                    WHERE domain_id = ? AND code = 'NEEDS_DISCRETION' AND cleared_at IS NULL
                     """,
-                    (domain_id, args.get("context_slice", "resolved_discretion"), now_iso),
+                    (domain_id,),
                 )
+                local_indicator["deferred_until"] = deferred_until
+                indicator_path = self.state_dir / f"{domain_id}_discretion_defer.yml"
+                indicator_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "domain_id": domain_id,
+                            "lease_epoch": int(dom["lease_epoch"] or 0),
+                            **local_indicator,
+                        },
+                        sort_keys=False,
+                    ),
+                    encoding="utf-8",
+                )
+                local_indicator["indicator_file"] = str(indicator_path)
+
+            elif decision == "block":
+                existing_block = self.conn.execute(
+                    """
+                    SELECT flag_id FROM flags
+                    WHERE domain_id = ? AND severity = 'block' AND cleared_at IS NULL
+                    LIMIT 1
+                    """,
+                    (domain_id,),
+                ).fetchone()
+                raised_new_block = False
+                if existing_block is None:
+                    context_slice = args.get("context_slice") or (
+                        discretion_rows[0]["context_slice"] if discretion_rows else "resolve_discretion:block"
+                    )
+                    self.conn.execute(
+                        """
+                        INSERT INTO flags (domain_id, code, severity, context_slice, raised_at, resolution)
+                        VALUES (?, 'DISCRETION_BLOCKED', 'block', ?, ?, 'raised_by_block')
+                        """,
+                        (domain_id, context_slice, now_iso),
+                    )
+                    raised_new_block = True
+                self.conn.execute(
+                    """
+                    UPDATE mandates
+                    SET status = 'blocked', resolved_at = ?
+                    WHERE domain_id = ? AND status = 'issued' AND directive = 'SPAWN_AGENT'
+                    """,
+                    (now_iso, domain_id),
+                )
+                local_indicator["raised_new_block"] = raised_new_block
+                local_indicator["honored_existing_block"] = existing_block is not None
+
+            elif decision == "approve":
+                cleared_cur = self.conn.execute(
+                    """
+                    UPDATE flags
+                    SET cleared_at = ?, resolution = 'approved'
+                    WHERE domain_id = ? AND code = 'NEEDS_DISCRETION' AND cleared_at IS NULL
+                    """,
+                    (now_iso, domain_id),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE mandates
+                    SET status = 'fulfilled', resolved_at = ?
+                    WHERE domain_id = ? AND status = 'issued' AND directive = 'SPAWN_AGENT'
+                    """,
+                    (now_iso, domain_id),
+                )
+                next_due = dom["next_due_at"]
+                if args.get("advance_due"):
+                    interval_sec = int(args.get("advance_sec") or dom["interval_sec"] or 28800)
+                    next_due = (now_dt + timedelta(seconds=interval_sec)).isoformat()
+                cooldown_until = dom["cooldown_until"]
+                if args.get("clear_cooldown"):
+                    cooldown_until = None
+
+                self.conn.execute(
+                    """
+                    UPDATE domains
+                    SET next_due_at = COALESCE(?, next_due_at),
+                        cooldown_until = ?
+                    WHERE domain_id = ?
+                    """,
+                    (next_due, cooldown_until, domain_id),
+                )
+                local_indicator["cleared_discretion_count"] = cleared_cur.rowcount
+                local_indicator["advanced_due"] = bool(args.get("advance_due"))
+                local_indicator["cleared_cooldown"] = bool(args.get("clear_cooldown"))
 
             next_rev = int(dom["registry_rev"]) + 1
             self.conn.execute(
@@ -557,9 +649,9 @@ class MoiraiGovernor:
             "resolved": True,
             "domain_id": domain_id,
             "decision": decision,
-            "cleared_discretion_flags": cleared,
             "status": status,
             "registry_rev": next_rev,
+            "indicator": local_indicator,
         }
 
     def pull_mandate(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -576,7 +668,7 @@ class MoiraiGovernor:
             if dom is None:
                 raise ValueError(f"Unregistered domain_id: {domain_id}")
 
-            lease_epoch = self._assert_lease(dom, args)
+            lease_epoch = self._assert_lease(dom, args, now_dt)
             self._expire_stale_mandates(domain_id, now_dt, now_iso)
 
             existing_issued = self.conn.execute(
@@ -709,6 +801,43 @@ class MoiraiGovernor:
             "next_due_at": next_due,
         }
 
+    def get_snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        domain_id = args["domain_id"]
+        now_dt = datetime.now(timezone.utc)
+        with self._tx():
+            dom = self.conn.execute(
+                "SELECT * FROM domains WHERE domain_id = ?",
+                (domain_id,),
+            ).fetchone()
+            if dom is None:
+                raise ValueError(f"Unregistered domain_id: {domain_id}")
+            self._assert_lease(dom, args, now_dt)
+            snap_path = write_domain_snapshot(self.conn, domain_id, self.state_dir)
+
+        loaded = yaml.safe_load(snap_path.read_text(encoding="utf-8")) or {}
+        return {
+            "domain_id": domain_id,
+            "snapshot_path": str(snap_path),
+            "snapshot": loaded,
+        }
+
+    def list_snapshots(self, _args: dict[str, Any]) -> dict[str, Any]:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        files = sorted(self.state_dir.glob("*_state.yml"))
+        items = []
+        for p in files:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            items.append(
+                {
+                    "domain_id": data.get("domain_id") or p.stem.removesuffix("_state"),
+                    "path": str(p),
+                    "updated_at": data.get("updated_at"),
+                    "status": data.get("status"),
+                    "registry_rev": data.get("registry_rev"),
+                }
+            )
+        return {"snapshots": items}
+
 
 def _emit_yaml_frame(payload: dict[str, Any]) -> None:
     doc = yaml.safe_dump(payload, sort_keys=False).rstrip()
@@ -760,6 +889,8 @@ def serve_stdio(governor: MoiraiGovernor) -> None:
                             "pull_mandate",
                             "resolve_flags",
                             "resolve_discretion",
+                            "get_snapshot",
+                            "list_snapshots",
                         ],
                     },
                 }
@@ -769,6 +900,8 @@ def serve_stdio(governor: MoiraiGovernor) -> None:
                 "pull_mandate",
                 "resolve_flags",
                 "resolve_discretion",
+                "get_snapshot",
+                "list_snapshots",
             ):
                 handler = getattr(governor, op)
                 out = handler(params)

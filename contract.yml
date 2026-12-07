@@ -1,0 +1,19 @@
+schema_version: v1
+ssot: moirai@shiro
+class: poc             # prod | poc
+type: spike            # prod: [core, ops] | poc: [spike, play]
+branch: main           # main | <repo>.ng | <repo>.dev
+active_slice: moirai-polarity-contract-and-poc-gate
+script_line_target: 0.0.y.x
+
+lifecycle_policy:
+  promotion_protocol: deferred_to_manifesto   # play -> poc -> prod lives in manifesto, not scripts
+  eligibility_tests: stubbed_deferred          # full eligibility matrix deferred; single PoC test wired
+
+compliance_tension:
+  track_mode: polarity_and_hardcode_delta
+  prod_requires_config_paths: true
+  prod_forbids_play_type: true
+  prod_forbids_hardcoded_paths: true
+  poc_allows_local_cwd_assets: true
+  mark_bump_forbids_unverified_work: true

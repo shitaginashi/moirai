@@ -34,8 +34,11 @@ def send_yaml(proc: subprocess.Popen[str], payload: dict) -> dict:
 
 
 def main() -> None:
-    repo_dir = Path(__file__).resolve().parent
-    server_path = repo_dir / "moirai_mcp.py"
+    repo_root = Path(__file__).resolve().parent.parent
+    server_path = repo_root / "moirai_mcp.py"
+    server_script = server_path
+    if not server_script.is_file():
+        server_script = Path(__file__).resolve().with_name("moirai_mcp.py")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)

@@ -52,7 +52,7 @@ def send_yaml_msg(proc: subprocess.Popen[str], msg: dict) -> dict:
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        server_script = Path(__file__).with_name("moirai_mcp.py")
+        server_script = Path(__file__).resolve().parent.parent / "moirai_mcp.py"
         env = {
             **os.environ,
             "MOIRAI_DATA_ROOT": str(tmp_path),

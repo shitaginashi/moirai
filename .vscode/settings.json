@@ -1,0 +1,28 @@
+{
+  "editor.fontSize": 22,
+  "editor.renderWhitespace": "all",
+  "security.workspace.trust.untrustedFiles": "open",
+  "python.envFile": "${workspaceFolder}/.env",
+  "python.analysis.extraPaths": [
+    ".",
+    "./lib",
+    "/media/shiro/RAN",
+    "/home/shiro"
+  ],
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.inlayHints.typeHints.enable": true,
+  "rust-analyzer.inlayHints.parameterHints.enable": true,
+  "rust-analyzer.inlayHints.chainingHints.enable": true,
+  "rust-analyzer.inlayHints.closingBraceHints.enable": true,
+  "rust-analyzer.terminal.useExternalTerminal": false,
+  "cSpell.userWords": [
+    "Hecatonchires"
+  ],
+  "zoo-code.debug": false,
+  "zoo-code.allowedCommands": [
+    "git log",
+    "git diff",
+    "git show"
+  ],
+  "zoo-code.deniedCommands": []
+}
